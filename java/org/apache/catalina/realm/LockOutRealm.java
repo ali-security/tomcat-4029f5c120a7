@@ -19,6 +19,7 @@ package org.apache.catalina.realm;
 import java.security.Principal;
 import java.security.cert.X509Certificate;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -70,6 +71,11 @@ public class LockOutRealm extends CombinedRealm {
      * recent.
      */
     protected Map<String,LockRecord> failedUsers = null;
+
+    /*
+     * Should user names (the keys) in the failedUsers Map be treated in a case sensitive manner. The default is false.
+     */
+    private boolean caseSensitive = false;
 
 
     @Override
@@ -205,6 +211,7 @@ public class LockOutRealm extends CombinedRealm {
      * time will be recorded and any attempt to authenticated a locked user will log a warning.
      */
     public boolean isLocked(String username) {
+        username = normalizeUsername(username);
         LockRecord lockRecord = null;
         synchronized (this) {
             lockRecord = failedUsers.get(username);
@@ -231,7 +238,7 @@ public class LockOutRealm extends CombinedRealm {
      */
     private synchronized void registerAuthSuccess(String username) {
         // Successful authentication means removal from the list of failed users
-        failedUsers.remove(username);
+        failedUsers.remove(normalizeUsername(username));
     }
 
 
@@ -239,6 +246,7 @@ public class LockOutRealm extends CombinedRealm {
      * After a failed authentication, add the record of the failed authentication.
      */
     private void registerAuthFailure(String username) {
+        username = normalizeUsername(username);
         LockRecord lockRecord = null;
         synchronized (this) {
             if (!failedUsers.containsKey(username)) {
@@ -337,6 +345,62 @@ public class LockOutRealm extends CombinedRealm {
      */
     public void setCacheRemovalWarningTime(int cacheRemovalWarningTime) {
         this.cacheRemovalWarningTime = cacheRemovalWarningTime;
+    }
+
+
+    public boolean getCaseSensitive() {
+        return caseSensitive;
+    }
+
+
+    public void setCaseSensitive(boolean caseSensitive) {
+        this.caseSensitive = caseSensitive;
+    }
+
+
+    private String normalizeUsername(String username) {
+        if (username != null && !getCaseSensitive()) {
+            return foldCase(username);
+        }
+        return username;
+    }
+
+
+    /*
+     * Case folding for case insensitive matching. LDAP servers use full case folding (RFC 4518, section 2.2 and RFC
+     * 3454, table B.2) which differs from simple lower casing for some characters. For example, U+00DF (sharp s) and
+     * U+1E9E (capital sharp s) fold to "ss" and the Greek final sigma (U+03C2) folds to sigma (U+03C3).
+     *
+     * ASCII is the common case and lower case exactly matches the folding so use the cheaper path for it.
+     */
+    private static String foldCase(String username) {
+        boolean ascii = true;
+        for (int i = 0; i < username.length(); i++) {
+            if (username.charAt(i) > 0x7F) {
+                ascii = false;
+                break;
+            }
+        }
+        if (ascii) {
+            return username.toLowerCase(Locale.ROOT);
+        }
+
+        // Upper casing expands U+00DF to "SS"
+        String upper = username.toUpperCase(Locale.ROOT);
+        StringBuilder sb = new StringBuilder(upper.length());
+        /*
+         * Lower case one code point at a time. String.toLowerCase() applies a context sensitive rule that converts
+         * sigma to final sigma at the end of a word which would stop final sigma and sigma matching.
+         */
+        upper.codePoints().forEach(cp -> {
+            if (cp == 0x1E9E) {
+                // Upper casing does not change U+1E9E but it folds to "ss"
+                sb.append("ss");
+            } else {
+                sb.appendCodePoint(Character.toLowerCase(cp));
+            }
+        });
+        return sb.toString();
     }
 
 

@@ -100,8 +100,13 @@ public class TestHttp2ParserValidateFrame {
 
 
     private static Http2Parser.Output createOutput() {
+        final HpackDecoder hpackDecoder = new HpackDecoder();
         return (Http2Parser.Output) Proxy.newProxyInstance(TestHttp2ParserValidateFrame.class.getClassLoader(),
                 new Class<?>[] { Http2Parser.Output.class }, (proxy, method, args) -> {
+                    if ("getHpackDecoder".equals(method.getName())) {
+                        // Http2Parser obtains the decoder in its constructor
+                        return hpackDecoder;
+                    }
                     throw new UnsupportedOperationException(method.getName());
                 });
     }

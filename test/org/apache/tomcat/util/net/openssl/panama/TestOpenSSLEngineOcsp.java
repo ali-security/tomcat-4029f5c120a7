@@ -23,6 +23,7 @@ import java.io.OutputStream;
 import java.lang.invoke.MethodHandle;
 import java.lang.reflect.Array;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -59,6 +60,7 @@ public class TestOpenSSLEngineOcsp {
 
     // Constants from OpenSSL's x509_vfy.h and ocsp.h
     private static final int X509_V_OK = 0;
+    private static final int X509_V_ERR_UNABLE_TO_GET_CRL = 3;
     private static final int X509_V_ERR_APPLICATION_VERIFICATION = 50;
     private static final int X509_V_ERR_OCSP_RESP_INVALID = 96;
     private static final int X509_V_ERR_OCSP_SIGNATURE_FAILURE = 97;
@@ -68,6 +70,11 @@ public class TestOpenSSLEngineOcsp {
     private static final int V_OCSP_CERTSTATUS_REVOKED = 1;
     private static final int V_OCSP_CERTSTATUS_UNKNOWN = 2;
     private static final int OCSP_RESPONSE_STATUS_SUCCESSFUL = 0;
+    private static final int SSL_VERIFY_PEER_FAIL_IF_NO_PEER_CERT = 2;
+    // DER encoded OCSPResponse with responseStatus tryLater (3) and no responseBytes
+    private static final byte[] OCSP_RESPONSE_TRY_LATER = { 0x30, 0x03, 0x0a, 0x01, 0x03 };
+    // Larger than the maximum OCSP response size the engine will read
+    private static final int OVERSIZED_PADDING = 200 * 1024;
     private static final int MBSTRING_ASC = 0x1001;
 
     private static final int DEFAULT_OCSP_TIMEOUT = 15000;
@@ -93,6 +100,7 @@ public class TestOpenSSLEngineOcsp {
     private static MethodHandle x509StoreCtxNew;
     private static MethodHandle x509StoreCtxFree;
     private static MethodHandle x509StoreCtxInit;
+    private static MethodHandle x509StoreCtxSetExData;
 
     // Used to create a test PKI and to create OCSP responses
     private static MethodHandle x509New;
@@ -137,6 +145,7 @@ public class TestOpenSSLEngineOcsp {
     private Object sslCtx;
     private Object engineState;
     private Object x509ctx;
+    private Object ssl;
 
 
     @BeforeClass
@@ -165,6 +174,8 @@ public class TestOpenSSLEngineOcsp {
         // Functions not exposed by openssl_h
         x509StoreCtxNew = downcall("X509_STORE_CTX_new", addressLayout);
         x509StoreCtxFree = downcall("X509_STORE_CTX_free", null, addressLayout);
+        x509StoreCtxSetExData = downcall("X509_STORE_CTX_set_ex_data", intLayout,
+                addressLayout, intLayout, addressLayout);
         x509StoreCtxInit = downcall("X509_STORE_CTX_init", intLayout,
                 addressLayout, addressLayout, addressLayout, addressLayout);
         x509New = downcall("X509_new", addressLayout);
@@ -266,6 +277,7 @@ public class TestOpenSSLEngineOcsp {
             // Frees the SSL and the BIO
             ((Runnable) engineState).run();
             engineState = null;
+            ssl = null;
         }
         if (sslCtx != null) {
             call("SSL_CTX_free", sslCtx);
@@ -359,6 +371,52 @@ public class TestOpenSSLEngineOcsp {
     }
 
 
+    @Test
+    public void testResponseTryLater() throws Throwable {
+        // The responder is temporarily unable to provide a status. The check must be reported as not completed.
+        createSignedResponseVerificationContext();
+
+        Assert.assertEquals(V_OCSP_CERTSTATUS_UNKNOWN,
+                processOCSPRequest(responderUrl("/try-later"), caCert, ocspLeafCert));
+        Assert.assertEquals(X509_V_ERR_UNABLE_TO_GET_CRL, getError());
+    }
+
+
+    @Test
+    public void testResponseOversized() throws Throwable {
+        // A valid response followed by more data than the maximum response size must not be accepted
+        createSignedResponseVerificationContext();
+
+        Assert.assertEquals(V_OCSP_CERTSTATUS_UNKNOWN,
+                processOCSPRequest(responderUrl("/oversized"), caCert, ocspLeafCert));
+        Assert.assertNotEquals(X509_V_OK, getError());
+    }
+
+
+    @Test
+    public void testVerifyCallbackFailsWhenOcspCheckNotCompleted() throws Throwable {
+        // OCSP soft-fail is not supported: if the OCSP check did not complete, verification must fail
+        createSignedResponseVerificationContext();
+        Field certificateVerifyMode = engineState.getClass().getDeclaredField("certificateVerifyMode");
+        certificateVerifyMode.setAccessible(true);
+        certificateVerifyMode.setInt(engineState, SSL_VERIFY_PEER_FAIL_IF_NO_PEER_CERT);
+        int idx = ((Integer) call("SSL_get_ex_data_X509_STORE_CTX_idx")).intValue();
+        Assert.assertEquals(Integer.valueOf(1),
+                x509StoreCtxSetExData.invokeWithArguments(x509ctx, Integer.valueOf(idx), ssl));
+        // The error an OCSP responder that could not be reached leaves behind
+        call("X509_STORE_CTX_set_error", x509ctx, Integer.valueOf(X509_V_ERR_UNABLE_TO_GET_CRL));
+
+        Class<?> verifyCallbackClass = Class.forName(ENGINE + "$VerifyCallback");
+        Constructor<?> constructor = verifyCallbackClass.getDeclaredConstructor();
+        constructor.setAccessible(true);
+        Object verifyCallback = constructor.newInstance();
+        Method apply = verifyCallbackClass.getDeclaredMethod("apply", int.class, memorySegmentClass);
+        apply.setAccessible(true);
+        Assert.assertEquals("Certificate accepted although the OCSP check was not completed", Integer.valueOf(0),
+                apply.invoke(verifyCallback, Integer.valueOf(1), x509ctx));
+    }
+
+
     private void doTestSignedOcspFailure(String path, int expectedError) throws Throwable {
         createSignedResponseVerificationContext();
 
@@ -383,7 +441,7 @@ public class TestOpenSSLEngineOcsp {
         }
 
         sslCtx = call("SSL_CTX_new", call("TLS_server_method"));
-        Object ssl = call("SSL_new", sslCtx);
+        ssl = call("SSL_new", sslCtx);
         Object networkBIO = call("BIO_new", call("BIO_s_mem"));
 
         Class<?> engineStateClass = Class.forName(ENGINE + "$EngineState");
@@ -556,6 +614,14 @@ public class TestOpenSSLEngineOcsp {
                 spec.thisUpdateOffset = ONE_DAY;
                 spec.nextUpdateOffset = Long.valueOf(2 * ONE_DAY);
                 break;
+            case "/try-later":
+                return OCSP_RESPONSE_TRY_LATER.clone();
+            case "/oversized": {
+                byte[] good = createOcspResponse(request, new ResponseSpec(V_OCSP_CERTSTATUS_GOOD, caCert, caKey));
+                byte[] oversized = new byte[good.length + OVERSIZED_PADDING];
+                System.arraycopy(good, 0, oversized, 0, good.length);
+                return oversized;
+            }
             case "/too-old":
                 spec = new ResponseSpec(V_OCSP_CERTSTATUS_GOOD, caCert, caKey);
                 spec.thisUpdateOffset = -ONE_DAY;

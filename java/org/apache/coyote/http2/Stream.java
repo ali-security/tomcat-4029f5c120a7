@@ -54,6 +54,7 @@ import org.apache.tomcat.util.http.parser.Host;
 import org.apache.tomcat.util.http.parser.HttpParser;
 import org.apache.tomcat.util.http.parser.Priority;
 import org.apache.tomcat.util.net.ApplicationBufferHandler;
+import org.apache.tomcat.util.net.SocketEvent;
 import org.apache.tomcat.util.net.WriteBuffer;
 import org.apache.tomcat.util.res.StringManager;
 
@@ -112,6 +113,11 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
 
     private final Object recycledLock = new Object();
     private volatile boolean recycled = false;
+    // The processor handling the request for this stream. Set when the processor is created.
+    private volatile StreamProcessor streamProcessor = null;
+    // A stream error raised by the connection thread while the processor was still processing the request.
+    private volatile StreamException streamError = null;
+    private final AtomicBoolean streamErrorNotified = new AtomicBoolean(false);
 
 
     Stream(Integer identifier, Http2UpgradeHandler handler) {
@@ -504,6 +510,12 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
                     setIncremental(p.getIncremental());
                 } catch (IOException ioe) {
                     // Not possible with StringReader
+                } catch (IllegalArgumentException iae) {
+                    // Invalid priority header field values should be ignored
+                    if (log.isTraceEnabled()) {
+                        log.trace(sm.getString("http2Parser.processFramePriorityUpdate.invalid", getConnectionId(),
+                                getIdAsString()), iae);
+                    }
                 }
                 break;
             }
@@ -813,22 +825,93 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
     }
 
 
+    /**
+     * Closes the stream following a stream error detected by the connection thread while processing incoming frames.
+     * <p>
+     * If a {@link StreamProcessor} is still processing the request, the request is, or may become, asynchronous. A
+     * waiting processor can only complete its clean-up (remove itself from the waiting processors and recycle itself)
+     * when it processes an event so it must be notified of the error. If the request is already in asynchronous mode
+     * that is done here. Otherwise it is done by the processor once the request becomes asynchronous.
+     *
+     * @param streamException The stream error
+     */
+    @SuppressWarnings("null") // processor is not null when it is referenced
+    final void closeOnStreamError(StreamException streamException) {
+        StreamProcessor processor = streamProcessor;
+        close(streamException);
+        if (processor != null && !recycled) {
+            /*
+             * Record the error before checking if the request is asynchronous. The processor checks for a recorded
+             * error after it has started asynchronous processing (see notifyProcessorOfStreamError()). With both
+             * fields volatile, at least one of the two threads is guaranteed to see the other's update so the processor
+             * is always notified, whichever thread wins the race.
+             */
+            streamError = streamException;
+            if (processor.isAsync()) {
+                notifyProcessorOfStreamError(processor);
+            }
+        }
+    }
+
+
+    /**
+     * Called by the {@link StreamProcessor} once the request has started asynchronous processing. If the connection
+     * thread raised a stream error before asynchronous processing started it will not have notified the processor, so
+     * do so now. Without the notification, nothing would clean up the processor until the asynchronous timeout fired
+     * (or never, if there is no timeout).
+     *
+     * @param processor The processor for this stream
+     */
+    final void notifyProcessorOfStreamError(StreamProcessor processor) {
+        // Notify once only, whichever thread gets here first
+        if (streamError != null && !recycled && streamErrorNotified.compareAndSet(false, true)) {
+            /*
+             * The request is deliberately not touched here. This may be called from a thread that does not own the
+             * request and the attributes of the request are not thread-safe. The processor sets the error attribute on
+             * the request when it processes the event (see StreamProcessor.process()).
+             *
+             * If the processor has already cleaned up before the event is processed, it ignores the event.
+             */
+            processor.processSocketEvent(SocketEvent.ERROR, true);
+        }
+    }
+
+
+    /**
+     * Obtain the stream error, if any, that was raised by the connection thread while the request for this stream was
+     * still being processed.
+     *
+     * @return The stream error or {@code null}
+     */
+    final StreamException getStreamError() {
+        return streamError;
+    }
+
+
+    final void setStreamProcessor(StreamProcessor streamProcessor) {
+        this.streamProcessor = streamProcessor;
+    }
+
+
     final void close(Http2Exception http2Exception) {
-        if (http2Exception instanceof StreamException) {
+        if (http2Exception == null || http2Exception instanceof StreamException) {
             try {
                 StreamException se = (StreamException) http2Exception;
-                if (log.isTraceEnabled()) {
-                    log.trace(sm.getString("stream.reset.send", getConnectionId(), getIdAsString(), se.getError()));
-                }
+                // se may be null when the clean-up is required without sending the reset
+                if (se != null) {
+                    if (log.isTraceEnabled()) {
+                        log.trace(sm.getString("stream.reset.send", getConnectionId(), getIdAsString(), se.getError()));
+                    }
 
-                // Need to update state atomically with the sending of the RST
-                // frame else other threads currently working with this stream
-                // may see the state change and send a RST frame before the RST
-                // frame triggered by this thread. If that happens the client
-                // may see out of order RST frames which may hard to follow if
-                // the client is unaware the RST frames may be received out of
-                // order.
-                handler.sendStreamReset(state, se);
+                    // Need to update state atomically with the sending of the RST
+                    // frame else other threads currently working with this stream
+                    // may see the state change and send a RST frame before the RST
+                    // frame triggered by this thread. If that happens the client
+                    // may see out of order RST frames which may hard to follow if
+                    // the client is unaware the RST frames may be received out of
+                    // order.
+                    handler.sendStreamReset(state, se);
+                }
 
                 cancelAllocationRequests();
                 inputBuffer.swallowUnread();
@@ -842,6 +925,8 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
             handler.closeConnection(http2Exception);
         }
         replace();
+        // If processing of this stream has not started, it never will
+        handler.discardQueuedStream(this);
     }
 
 
@@ -882,6 +967,16 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
      * should be sufficient) but it is implemented as precaution along with the WARN level logging.
      */
     final void recycle() {
+        recycle(true);
+    }
+
+
+    /*
+     * As recycle() but the request and response are only added to the pool for re-use if reuseRequestAndResponse is
+     * true. They must not be re-used if another thread may still be using them (e.g. when a stream that never started
+     * processing is discarded by the Http2UpgradeHandler).
+     */
+    final void recycle(boolean reuseRequestAndResponse) {
         if (recycled) {
             log.warn(sm.getString("stream.recycle.duplicate", getConnectionId(), getIdAsString()));
             return;
@@ -898,7 +993,9 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
         }
         coyoteRequest.recycle();
         coyoteResponse.recycle();
-        handler.getProtocol().pushRequestAndResponse(coyoteRequest);
+        if (reuseRequestAndResponse) {
+            handler.getProtocol().pushRequestAndResponse(coyoteRequest);
+        }
     }
 
 
@@ -944,6 +1041,11 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
 
     boolean isTrailerFieldsSupported() {
         return !streamOutputBuffer.endOfStreamSent;
+    }
+
+
+    boolean canReset() {
+        return state.canReset();
     }
 
 

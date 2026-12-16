@@ -16,8 +16,12 @@
  */
 package org.apache.catalina.servlets;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
@@ -73,6 +77,19 @@ public class TestCGIServlet extends TomcatBaseTest {
             "echo \"" + CGI_MARKER + "\"" + "\n" +
             "echo \"SCRIPT_NAME=[$SCRIPT_NAME]\"" + "\n" +
             "echo \"PATH_INFO=[$PATH_INFO]\"" + "\n";
+
+    private static final String STDIN_SCRIPT_FILE = "stdin.sh";
+    private static final String STDIN_MARKER = "STDIN-CLOSED";
+    /* Reads its standard input until the end of the stream. */
+    private static final String STDIN_SCRIPT =
+            "#!/bin/sh" + "\n" +
+            "echo \"Content-Type: text/plain\"" + "\n" +
+            "echo \"\"" + "\n" +
+            "echo \"" + CGI_MARKER + "\"" + "\n" +
+            "cat" + "\n" +
+            "echo \"\"" + "\n" +
+            "echo \"" + STDIN_MARKER + "\"" + "\n";
+    private static final int CGI_CLIENT_TIMEOUT_MS = 30000;
 
     private File tempDocBase;
     private File cgiDir;
@@ -236,6 +253,78 @@ public class TestCGIServlet extends TomcatBaseTest {
     }
 
 
+    /*
+     * The standard input of the CGI process must be closed when the request
+     * has no body. The original implementation only provided (and closed) the
+     * standard input of the CGI process when CONTENT_LENGTH was set so a script
+     * that read its standard input blocked forever, tying up the request
+     * processing thread.
+     */
+    @Test
+    public void testScriptStdinClosedWithoutRequestBody() throws Exception {
+        createScript(cgiDir, STDIN_SCRIPT_FILE, STDIN_SCRIPT);
+
+        startCgiServlet();
+
+        ByteChunk responseBody = new ByteChunk();
+        int rc = getUrl("http://localhost:" + getPort() + "/cgi-bin/" + STDIN_SCRIPT_FILE,
+                responseBody, CGI_CLIENT_TIMEOUT_MS, null, null);
+
+        String body = toString(responseBody);
+        Assert.assertEquals(body, 200, rc);
+        Assert.assertTrue(body, body.contains(CGI_MARKER));
+        Assert.assertTrue(body, body.contains(STDIN_MARKER));
+    }
+
+
+    /*
+     * A chunked request body has no Content-Length so CONTENT_LENGTH is not
+     * set. The original implementation neither passed the body to the CGI
+     * process nor closed its standard input so a script that read its standard
+     * input blocked forever. The body must be passed to the script and the
+     * standard input closed once the body has been read.
+     */
+    @Test
+    public void testScriptStdinChunkedRequestBody() throws Exception {
+        createScript(cgiDir, STDIN_SCRIPT_FILE, STDIN_SCRIPT);
+
+        startCgiServlet();
+
+        String requestBody = "CGI-REQUEST-BODY";
+        String request = "POST /cgi-bin/" + STDIN_SCRIPT_FILE + " HTTP/1.1" + "\r\n" +
+                "Host: localhost:" + getPort() + "\r\n" +
+                "Content-Type: text/plain" + "\r\n" +
+                "Transfer-Encoding: chunked" + "\r\n" +
+                "Connection: close" + "\r\n" +
+                "\r\n" +
+                Integer.toHexString(requestBody.length()) + "\r\n" +
+                requestBody + "\r\n" +
+                "0" + "\r\n" +
+                "\r\n";
+
+        String response;
+        try (Socket socket = new Socket("localhost", getPort())) {
+            socket.setSoTimeout(CGI_CLIENT_TIMEOUT_MS);
+            OutputStream os = socket.getOutputStream();
+            os.write(request.getBytes(StandardCharsets.ISO_8859_1));
+            os.flush();
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            InputStream is = socket.getInputStream();
+            byte[] buf = new byte[1024];
+            int read;
+            while ((read = is.read(buf)) > 0) {
+                baos.write(buf, 0, read);
+            }
+            response = new String(baos.toByteArray(), StandardCharsets.ISO_8859_1);
+        }
+
+        Assert.assertTrue(response, response.startsWith("HTTP/1.1 200"));
+        Assert.assertTrue(response, response.contains(CGI_MARKER));
+        Assert.assertTrue(response, response.contains(requestBody));
+        Assert.assertTrue(response, response.contains(STDIN_MARKER));
+    }
+
+
     private Context startCgiServlet() throws Exception {
         Tomcat tomcat = getTomcatInstance();
         Context ctxt = tomcat.addContext("", tempDocBase.getAbsolutePath());
@@ -260,8 +349,13 @@ public class TestCGIServlet extends TomcatBaseTest {
 
 
     private static void createScript(File dir, String name) throws IOException {
+        createScript(dir, name, SCRIPT);
+    }
+
+
+    private static void createScript(File dir, String name, String content) throws IOException {
         File script = new File(dir, name);
-        Files.write(script.toPath(), SCRIPT.getBytes(StandardCharsets.ISO_8859_1));
+        Files.write(script.toPath(), content.getBytes(StandardCharsets.ISO_8859_1));
         Assert.assertTrue(script.isFile());
     }
 
